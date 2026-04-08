@@ -1,0 +1,20 @@
+[package]
+name = "reconcile-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+description = "In-process bridge between claw-code's runtime and a Reconcile system definition. Loads spec files from a workspace, runs structural conformance checks against proposed code edits, and surfaces violations as typed results."
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
+regex = "1"
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

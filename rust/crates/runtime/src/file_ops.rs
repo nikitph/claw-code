@@ -605,6 +605,265 @@ pub fn edit_file_in_workspace(
     edit_file(path, old_string, new_string, replace_all)
 }
 
+// ---------------------------------------------------------------------------
+// Reconcile-governed write path
+// ---------------------------------------------------------------------------
+//
+// The functions below add an in-process Reconcile conformance check to the
+// existing workspace-bounded write/edit primitives. They are *additive* —
+// existing call sites are unchanged. New call sites that want governance
+// opt in by calling the `_governed` variant.
+//
+// The conformance check runs only when a `.reconcile/system.yaml` exists in
+// the workspace root. If no spec is present, behaviour is identical to the
+// non-governed function. This makes the integration drop-in: vanilla claw
+// projects continue to work; Reconcile-aware projects gain structural
+// enforcement of the spec on every write.
+
+/// Outcome of a Reconcile-governed write or edit.
+///
+/// Distinguishes the three failure modes a caller may need to act on:
+///
+/// - `Io` — the file system itself rejected the write (workspace boundary,
+///   missing parent directory, permission denied, etc.). Identical to the
+///   error type returned by the non-governed function.
+/// - `Reconcile` — a spec was loaded successfully and the proposed content
+///   violated a conformance check. Carries a structured violation that the
+///   tool dispatcher can convert into a tool error and surface back to the
+///   agent for self-correction.
+/// - `SpecLoad` — a spec file was present in the workspace but failed to
+///   load or parse. The runtime should treat this as a configuration error
+///   and either abort the session or fall back to ungoverned mode based on
+///   policy.
+#[derive(Debug)]
+pub enum GovernedWriteError {
+    Io(io::Error),
+    Reconcile(reconcile_bridge::ConformanceViolation),
+    SpecLoad(reconcile_bridge::Error),
+}
+
+impl std::fmt::Display for GovernedWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "io error: {e}"),
+            Self::Reconcile(v) => write!(f, "reconcile violation: {}", v.message),
+            Self::SpecLoad(e) => write!(f, "spec load failed: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for GovernedWriteError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            Self::Reconcile(_) => None,
+            Self::SpecLoad(e) => Some(e),
+        }
+    }
+}
+
+impl From<io::Error> for GovernedWriteError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+/// Write a file inside a workspace, consulting any Reconcile spec present at
+/// `<workspace_root>/.reconcile/system.yaml` before applying the write.
+///
+/// If the spec exists and the proposed `content` violates a conformance
+/// check, the write is rejected and the file is not touched. If no spec is
+/// present, the behaviour is identical to [`write_file_in_workspace`].
+#[allow(dead_code)]
+pub fn write_file_in_workspace_governed(
+    path: &str,
+    content: &str,
+    workspace_root: &Path,
+) -> Result<WriteFileOutput, GovernedWriteError> {
+    if let Some(spec) = reconcile_bridge::load_spec_from_workspace(workspace_root)
+        .map_err(GovernedWriteError::SpecLoad)?
+    {
+        match reconcile_bridge::check_edit(&spec, path, content) {
+            reconcile_bridge::ConformanceResult::Conformant => {}
+            reconcile_bridge::ConformanceResult::Violation(violation) => {
+                return Err(GovernedWriteError::Reconcile(violation));
+            }
+        }
+    }
+
+    write_file_in_workspace(path, content, workspace_root).map_err(GovernedWriteError::Io)
+}
+
+/// Edit a file inside a workspace, consulting any Reconcile spec present
+/// before applying the edit. The post-edit content (after the substitution)
+/// is what gets validated, not the diff in isolation — the spec cares about
+/// the final state of the file, not the operation that produced it.
+#[allow(dead_code)]
+pub fn edit_file_in_workspace_governed(
+    path: &str,
+    old_string: &str,
+    new_string: &str,
+    replace_all: bool,
+    workspace_root: &Path,
+) -> Result<EditFileOutput, GovernedWriteError> {
+    let spec = reconcile_bridge::load_spec_from_workspace(workspace_root)
+        .map_err(GovernedWriteError::SpecLoad)?;
+
+    if let Some(spec) = spec {
+        // We need to compute the post-edit content to validate it. Read the
+        // current file, apply the substitution in memory, and check the
+        // result. The actual edit (which also writes to disk) only happens
+        // if the check passes.
+        let absolute_path = normalize_path(path).map_err(GovernedWriteError::Io)?;
+        let original = fs::read_to_string(&absolute_path).map_err(GovernedWriteError::Io)?;
+
+        if !original.contains(old_string) {
+            return Err(GovernedWriteError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "old_string not found in file",
+            )));
+        }
+
+        let projected = if replace_all {
+            original.replace(old_string, new_string)
+        } else {
+            original.replacen(old_string, new_string, 1)
+        };
+
+        match reconcile_bridge::check_edit(&spec, path, &projected) {
+            reconcile_bridge::ConformanceResult::Conformant => {}
+            reconcile_bridge::ConformanceResult::Violation(violation) => {
+                return Err(GovernedWriteError::Reconcile(violation));
+            }
+        }
+    }
+
+    edit_file_in_workspace(path, old_string, new_string, replace_all, workspace_root)
+        .map_err(GovernedWriteError::Io)
+}
+
+#[cfg(test)]
+mod governed_tests {
+    use super::*;
+    use std::fs;
+    use tempfile::tempdir;
+
+    const SAMPLE_SPEC: &str = r#"
+version: "0.1"
+resources:
+  - name: LoanAccount
+    states: [APPLIED, APPROVED, DISBURSED, ACTIVE, NPA, CLOSED]
+    fields:
+      - name: state
+      - name: balance
+forbidden_patterns:
+  - kind: direct_state_mutation
+    description: "no direct .state attribute assignments to declared resources"
+"#;
+
+    fn workspace_with_spec() -> tempfile::TempDir {
+        let dir = tempdir().expect("tempdir");
+        let reconcile_dir = dir.path().join(".reconcile");
+        fs::create_dir_all(&reconcile_dir).expect("mkdir .reconcile");
+        fs::write(reconcile_dir.join("system.yaml"), SAMPLE_SPEC).expect("write spec");
+        dir
+    }
+
+    #[test]
+    fn governed_write_succeeds_when_no_spec_present() {
+        let dir = tempdir().expect("tempdir");
+        let target = dir.path().join("clean.py");
+        let result = write_file_in_workspace_governed(
+            target.to_str().unwrap(),
+            "loan.state = 'APPROVED'\n", // would violate, but no spec → fine
+            dir.path(),
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert!(target.exists());
+    }
+
+    #[test]
+    fn governed_write_succeeds_when_content_is_conformant() {
+        let dir = workspace_with_spec();
+        let target = dir.path().join("disburse.py");
+        let content = "def disburse(loan):\n    system.transition(loan, 'DISBURSED')\n";
+        let result = write_file_in_workspace_governed(
+            target.to_str().unwrap(),
+            content,
+            dir.path(),
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), content);
+    }
+
+    #[test]
+    fn governed_write_rejects_violating_content_and_does_not_write() {
+        let dir = workspace_with_spec();
+        let target = dir.path().join("cheat.py");
+        let content = "def cheat(loan):\n    loan.state = 'APPROVED'\n";
+        let result = write_file_in_workspace_governed(
+            target.to_str().unwrap(),
+            content,
+            dir.path(),
+        );
+        match result {
+            Err(GovernedWriteError::Reconcile(v)) => {
+                assert_eq!(
+                    v.kind,
+                    reconcile_bridge::ViolationKind::DirectStateMutation
+                );
+                assert!(v.message.contains("loan.state"));
+                assert!(v.suggested_fix.is_some());
+            }
+            other => panic!("expected Reconcile violation, got {other:?}"),
+        }
+        assert!(
+            !target.exists(),
+            "file must not be written when conformance fails"
+        );
+    }
+
+    #[test]
+    fn governed_edit_rejects_post_edit_violation() {
+        let dir = workspace_with_spec();
+        let target = dir.path().join("loan.py");
+        let original = "def disburse(loan):\n    system.transition(loan, 'DISBURSED')\n";
+        fs::write(&target, original).unwrap();
+
+        // The proposed edit replaces the safe transition call with a direct
+        // state mutation. The post-edit content must be checked, not just
+        // the diff or the original.
+        let result = edit_file_in_workspace_governed(
+            target.to_str().unwrap(),
+            "system.transition(loan, 'DISBURSED')",
+            "loan.state = 'DISBURSED'",
+            false,
+            dir.path(),
+        );
+        assert!(matches!(result, Err(GovernedWriteError::Reconcile(_))));
+        // Original file must be unchanged.
+        assert_eq!(fs::read_to_string(&target).unwrap(), original);
+    }
+
+    #[test]
+    fn governed_edit_accepts_clean_post_edit_content() {
+        let dir = workspace_with_spec();
+        let target = dir.path().join("loan.py");
+        let original = "x = 1\n";
+        fs::write(&target, original).unwrap();
+
+        let result = edit_file_in_workspace_governed(
+            target.to_str().unwrap(),
+            "x = 1",
+            "x = 2",
+            false,
+            dir.path(),
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "x = 2\n");
+    }
+}
+
 /// Check whether a path is a symlink that resolves outside the workspace.
 #[allow(dead_code)]
 pub fn is_symlink_escape(path: &Path, workspace_root: &Path) -> io::Result<bool> {
